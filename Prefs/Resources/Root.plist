@@ -129,6 +129,52 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Floating Dock</string>
+			<key>footerText</key>
+			<string>For FloatingDockXVI. Automatic uses its own row: 5 apps on iPhone. More apps on a page makes them smaller.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>label</key>
+			<string>Apps per Page</string>
+			<key>key</key>
+			<string>floatingPerPage</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>defaults</key>
+			<string>com.alienjax.riffle</string>
+			<key>PostNotification</key>
+			<string>com.alienjax.riffle/ReloadPrefs</string>
+			<key>validTitles</key>
+			<array>
+				<string>Automatic</string>
+				<string>4</string>
+				<string>5</string>
+				<string>6</string>
+				<string>7</string>
+				<string>8</string>
+				<string>9</string>
+				<string>10</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>4</integer>
+				<integer>5</integer>
+				<integer>6</integer>
+				<integer>7</integer>
+				<integer>8</integer>
+				<integer>9</integer>
+				<integer>10</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
 			<key>footerText</key>
 			<string>Puts your extra dock apps back after a rejailbreak.</string>
 		</dict>

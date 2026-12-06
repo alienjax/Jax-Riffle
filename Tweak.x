@@ -20,6 +20,8 @@
 //     watchdog would. After that the tweak stays off until it is turned back on in Settings.
 //  7. Page transitions (Transitions.h): only while the pages move, each dock app gets the chosen transition's
 //     transform and alpha. At rest and in jiggle mode the apps look exactly as SpringBoard left them.
+//  8. The floating dock (FloatingDockXVI turns on SpringBoard's iPad-style dock): its app list gets the same
+//     pages, a page being its stock row (5 apps on iPhone), and the dock is sized for at most one page of apps.
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -42,7 +44,7 @@
 #endif
 #import "Transitions.h"
 
-#define JRFVersion @"0.3.11"
+#define JRFVersion @"0.3.12"
 #define JRFPrefsDomain @"com.alienjax.riffle"
 #define JRFPrefsChangedNotification "com.alienjax.riffle/ReloadPrefs"
 #define JRFDockBackupPath @"/var/mobile/Library/Preferences/com.alienjax.riffle.dock-backup.plist"
@@ -60,9 +62,11 @@
 #define JRFLaunchFreezeRestartSeconds 40.0
 
 #define JRFAppsPerPage 4 // most apps on one page, like the stock iPhone dock
+#define JRFMaxSlotsPerPage 10 // most apps on one page of any dock (the floating dock's row is 5 on iPhone)
 #define JRFMaxPages 10    // pages appear as they're needed, up to this many (40 apps)
 
 static NSString *const JRFDockIconLocation = @"SBIconLocationDock";
+static NSString *const JRFFloatingDockIconLocation = @"SBIconLocationFloatingDock"; // FloatingDockXVI's dock
 static NSString *const JRFIconStateDockKey = @"buttonBar";
 static NSString *const JRFIconStateListsKey = @"iconLists";
 
@@ -150,6 +154,7 @@ typedef struct JRFIconCoordinate {
 - (NSUInteger)columnAtPoint:(CGPoint)point metrics:(id)metrics fractionOfDistanceThroughColumn:(double *)fraction;
 - (NSUInteger)rowAtPoint:(CGPoint)point metrics:(id)metrics;
 - (BOOL)allowsAddingIconCount:(NSUInteger)count;
+- (NSString *)iconLocation;
 @end
 
 @interface SBDockIconListView : SBIconListView
@@ -164,6 +169,17 @@ typedef struct JRFIconCoordinate {
 @interface SBDockView : UIView
 - (id)dockListView;
 - (UIView *)backgroundView;
+@end
+
+// SpringBoard's iPad-style dock, which FloatingDockXVI turns on for iPhone.
+@interface SBFloatingDockView : UIView
+- (id)userIconListView;
+- (UIView *)backgroundView;
+- (double)iconContentScale;
+- (double)interIconSpacing;
+- (double)maximumDockContinuousCornerRadius;
+- (double)iconContentScaleForNumberOfUserIcons:(unsigned long long)count;
+- (id)delegate;
 @end
 
 @interface SBHIconManager : NSObject
@@ -225,6 +241,11 @@ static BOOL gAppOpenResetsDock = NO;   // live: opening an app takes the dock ba
 static BOOL gRestoreDock = YES;        // live
 static JRFTransition gTransition = JRFTransitionScroll; // live: how the pages change (Transitions.h)
 static NSUInteger gIconsPerPage = 0;   // learned from the stock dock layout (4 on iPhone)
+static NSUInteger gFloatingPerPage = 0; // apps on a page of the floating dock (0 until its row is seen)
+static NSUInteger gFloatingStockRow = 0; // the floating dock's stock row (5 apps on iPhone)
+static NSUInteger gFloatingSetting = 0; // live: apps per floating dock page from Settings, 0 = its stock row
+static BOOL gFloatingPageSizeChanged = NO; // the floating dock's next layout checks its app size
+static NSInteger gFloatingMetricsDepth = 0; // > 0 (main thread) while the floating dock works out its size
 
 static BOOL JRFPrefBool(NSUserDefaults *defaults, NSString *key, BOOL fallback) {
 	id value = [defaults objectForKey:key];
@@ -249,6 +270,9 @@ static void JRFLoadLivePrefs(void) {
 	gHomeResetsDock = JRFPrefBool(defaults, @"homeResetsDock", YES);
 	gAppOpenResetsDock = JRFPrefBool(defaults, @"appOpenResetsDock", NO);
 	gRestoreDock = JRFPrefBool(defaults, @"restoreDock", YES);
+	id floating = [defaults objectForKey:@"floatingPerPage"];
+	NSInteger perPage = [floating respondsToSelector:@selector(integerValue)] ? [floating integerValue] : 0;
+	gFloatingSetting = (perPage >= 2 && perPage <= JRFMaxSlotsPerPage) ? (NSUInteger)perPage : 0;
 }
 
 static void JRFLoadLaunchPrefs(void) {
@@ -261,7 +285,7 @@ static NSUInteger JRFIconsPerPage(void) {
 }
 
 static NSUInteger JRFDockCapacity(void) {
-	return JRFIconsPerPage() * gPages;
+	return MAX(JRFIconsPerPage(), gFloatingPerPage) * gPages;
 }
 
 #pragma mark - Diagnostics report
@@ -584,8 +608,11 @@ static BOOL JRFStockQueryActive(void) {
 
 // Makes the long side of the dock grid hold every page: 4 slots per page. Idempotent: the stock values are
 // remembered on the configuration object the first time it is seen.
+static const void *JRFFloatingConfigKey = &JRFFloatingConfigKey; // marks the floating dock's configuration
+
 static BOOL JRFPatchDockConfiguration(SBIconListGridLayoutConfiguration *config) {
 	if (!JRFActive() || ![config respondsToSelector:@selector(setNumberOfPortraitColumns:)]) return NO;
+	if (objc_getAssociatedObject(config, JRFFloatingConfigKey)) return NO; // the floating dock's (see below)
 
 	JRFStockGrid *stock = objc_getAssociatedObject(config, JRFStockGridKey);
 	if (!stock) {
@@ -623,6 +650,43 @@ static BOOL JRFPatchDockConfiguration(SBIconListGridLayoutConfiguration *config)
 	if (config.numberOfLandscapeColumns != landscapeColumns) { config.numberOfLandscapeColumns = landscapeColumns; changed = YES; }
 	if (config.numberOfLandscapeRows != landscapeRows) { config.numberOfLandscapeRows = landscapeRows; changed = YES; }
 	return changed;
+}
+
+// The floating dock's row (SBIconLocationFloatingDock, FloatingDockXVI): a page is its stock row (5 apps on
+// iPhone), and the row is made long enough for every page, like the iPhone dock's.
+static BOOL JRFPatchFloatingConfiguration(SBIconListGridLayoutConfiguration *config) {
+	if (!JRFActive() || ![config respondsToSelector:@selector(setNumberOfPortraitColumns:)]) return NO;
+	JRFStockGrid *stock = objc_getAssociatedObject(config, JRFStockGridKey);
+	if (!stock) {
+		stock = [JRFStockGrid new];
+		stock.portraitColumns = config.numberOfPortraitColumns;
+		stock.portraitRows = config.numberOfPortraitRows;
+		stock.landscapeColumns = config.numberOfLandscapeColumns;
+		stock.landscapeRows = config.numberOfLandscapeRows;
+		objc_setAssociatedObject(config, JRFStockGridKey, stock, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	if (!objc_getAssociatedObject(config, JRFFloatingConfigKey)) {
+		objc_setAssociatedObject(config, JRFFloatingConfigKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		JRFDiagSet(@"stock floating dock grid", [NSString stringWithFormat:@"%lu x %lu portrait, %lu x %lu landscape",
+			(unsigned long)stock.portraitColumns, (unsigned long)stock.portraitRows,
+			(unsigned long)stock.landscapeColumns, (unsigned long)stock.landscapeRows]);
+	}
+	// Only a one-row floating dock (another tweak may have changed it).
+	if (stock.portraitRows != 1 || stock.portraitColumns < 2 || stock.portraitColumns > JRFMaxSlotsPerPage) return NO;
+	NSUInteger perPage = gFloatingSetting ?: stock.portraitColumns;
+	if ((gFloatingPerPage != perPage || gFloatingStockRow != stock.portraitColumns) && [NSThread isMainThread]) {
+		gFloatingPerPage = perPage;
+		gFloatingStockRow = stock.portraitColumns;
+		JRFDiagSet(@"floating dock apps per page", [NSString stringWithFormat:@"%lu (%@; its own row is %lu)", (unsigned long)perPage,
+			gFloatingSetting ? @"from Settings" : @"automatic", (unsigned long)stock.portraitColumns]);
+		if (gDockModel) JRFRaiseDockModelStorage(gDockModel);
+		gFloatingPageSizeChanged = YES;
+	}
+	NSUInteger slots = perPage * gPages;
+	if ([NSThread isMainThread]) [gPatchedConfigs addObject:config];
+	if (config.numberOfPortraitColumns == slots) return NO;
+	config.numberOfPortraitColumns = slots;
+	return YES;
 }
 
 static SBIconListGridLayoutConfiguration *JRFLayoutConfigurationForList(SBIconListView *list) {
@@ -924,7 +988,7 @@ static BOOL gDockOperating = NO; // the paged dock has been set up at least once
 
 @interface JRFDockState : NSObject <UIScrollViewDelegate> {
 @public
-	CGPoint _slotOrigins[JRFAppsPerPage + 1][JRFAppsPerPage]; // [apps on the page][slot] -> origin on page 0 (list coordinates)
+	CGPoint _slotOrigins[JRFMaxSlotsPerPage + 1][JRFMaxSlotsPerPage]; // [apps on the page][slot] -> origin on page 0 (list coordinates)
 }
 @property (nonatomic, weak) UIView *dockView;
 @property (nonatomic, weak) UIView *hostView;        // the list's original superview, where the clip view lives
@@ -960,6 +1024,9 @@ static BOOL gDockOperating = NO; // the paged dock has been set up at least once
 @property (nonatomic) CGFloat pageLength;            // one page along the dock
 @property (nonatomic) CGFloat pitch;                 // from one app to the next
 @property (nonatomic) CGFloat iconLength;            // app icon view size along the dock
+@property (nonatomic) CGFloat visualIconLength;      // the picture inside it, if drawn smaller (floating dock); 0 = the same
+@property (nonatomic) BOOL floating;                 // the floating dock (FloatingDockXVI), not the iPhone dock
+@property (nonatomic) BOOL floatingSizeCheck;        // check once that SpringBoard sized its apps for this page size
 @property (nonatomic) CGFloat iconBottom;            // bottom of the dock apps (dock coordinates), 0 if unknown
 @property (nonatomic) NSUInteger iconsPerPage;
 @property (nonatomic) NSUInteger maxPages;
@@ -1312,6 +1379,8 @@ static void JRFLayoutPageControl(JRFDockState *state) {
 	CGFloat centerY = bottom - 8.0;
 	if (state.iconBottom > 0 && bottom - state.iconBottom > 6.0) {
 		centerY = state.iconBottom + MIN((CGFloat)10.0, (bottom - state.iconBottom) / 2.0);
+	} else if (state.floating) {
+		centerY = bottom + 6.0; // the floating dock's apps fill it: just under it instead
 	}
 	CGRect clip = [state.clipView.superview convertRect:state.clipView.frame toView:dock];
 	CGSize size = [dots sizeForNumberOfPages:(NSInteger)state.pagesShown];
@@ -1324,15 +1393,27 @@ static void JRFLayoutPageControl(JRFDockState *state) {
 
 // Pins SpringBoard's layout metrics for the long row to the stock dock: stock gap, icon size and edge
 // insets, and no re-centring of a row that isn't full.
+// The picture of an app along the dock (the floating dock draws it smaller than the app's view).
+static CGFloat JRFVisualIconLength(JRFDockState *state) {
+	return state.visualIconLength > 0 ? state.visualIconLength : state.iconLength;
+}
+
+// From one app's picture to the next.
+static CGFloat JRFIconGap(JRFDockState *state) {
+	return MAX((CGFloat)0, state.pitch - JRFVisualIconLength(state));
+}
+
 static void JRFPatchDockMetrics(id metrics, JRFDockState *state) {
 	if (!metrics || !state.geometryValid || JRFStockQueryActive()) return;
 	if (gMetricsClass && ![metrics isKindOfClass:gMetricsClass]) return;
 	BOOL horizontal = state.horizontal;
 	NSUInteger slots = state.iconsPerPage * state.maxPages;
-	CGFloat gap = MAX((CGFloat)0, state.pitch - state.iconLength);
-	CGFloat lead = JRFMainOf(state->_slotOrigins[state.iconsPerPage][0], horizontal);
+	CGFloat visual = JRFVisualIconLength(state);
+	CGFloat gap = JRFIconGap(state);
+	// SpringBoard measures the insets to the pictures.
+	CGFloat lead = JRFMainOf(state->_slotOrigins[state.iconsPerPage][0], horizontal) + (state.iconLength - visual) / 2.0;
 	CGFloat listLength = JRFMainLength(state.appliedListFrame.size, horizontal);
-	CGFloat trail = MAX((CGFloat)0, listLength - lead - slots * state.iconLength - (slots - 1) * gap);
+	CGFloat trail = MAX((CGFloat)0, listLength - lead - slots * visual - (slots - 1) * gap);
 
 	CGSize *spacing = JRFIvarPointer(metrics, "_iconSpacing", "{CGSize");
 	if (spacing) {
@@ -1730,7 +1811,9 @@ static void JRFLayoutDockInner(UIView *dock, SBIconListView *list, JRFDockState 
 			CGFloat pitch = (last - first) / (CGFloat)(perPage - 1);
 			CGFloat iconLength = JRFMainLength(measurement.metricsValid ? measurement.iconSize : JRFIconViewSize(list), horizontal);
 			if (isfinite(pitch) && pitch >= iconLength && iconLength > 1) {
-				memcpy(state->_slotOrigins, measurement.origins, sizeof(measurement.origins));
+				for (NSUInteger count = 1; count <= perPage; count++) {
+					for (NSUInteger slot = 0; slot < count; slot++) state->_slotOrigins[count][slot] = measurement.origins[count][slot];
+				}
 				state.iconLength = iconLength;
 				state.pitch = pitch;
 				usable = YES;
@@ -1915,6 +1998,234 @@ static void JRFRestoreStockDocks(void) {
 	for (JRFDockState *state in gDockStates.allObjects) JRFRestoreStockDock(state);
 }
 
+#pragma mark - The floating dock (FloatingDockXVI)
+
+// FloatingDockXVI (or anything else that turns on SpringBoard's iPad-style floating dock) replaces the iPhone
+// dock with an SBFloatingDockView. Its app list is an SBDockIconListView too, so it gets the same pages: the
+// list moves into the pager, clipped to the list's own stretch of the floating dock (so pages never slide
+// under its recent apps), and a page holds the floating dock's stock row (5 apps on iPhone). The floating dock
+// is sized for at most one page of apps, so they keep the size of a full stock row instead of shrinking until
+// every app fits at once.
+
+static SBIconListView *JRFFloatingUserList(UIView *dock) {
+	id list = JRFObjectIvar(dock, "_userIconListView");
+	if (!JRFIsDockListView(list) && [dock respondsToSelector:@selector(userIconListView)]) list = [(SBFloatingDockView *)dock userIconListView];
+	if (!JRFIsDockListView(list)) return nil;
+	if ([list respondsToSelector:@selector(iconLocation)]) {
+		id location = [list iconLocation];
+		if ([location isKindOfClass:[NSString class]] && ![location isEqualToString:JRFFloatingDockIconLocation]) return nil;
+	}
+	return list;
+}
+
+// How many apps the list really holds (also while the floating dock works out its size).
+static NSUInteger JRFRealIconCount(SBIconListView *list) {
+	if (!list) return 0;
+	NSInteger saved = gFloatingMetricsDepth;
+	gFloatingMetricsDepth = 0;
+	NSUInteger count = JRFIconCount(list);
+	gFloatingMetricsDepth = saved;
+	return count;
+}
+
+// After the page size changes (or the first time the dock is seen), make sure SpringBoard drew the apps for the
+// apps on a page: if it sized the dock before the tweak knew the page size, ask the dock's controller to size
+// it again. Once per change, and a few times a minute at most.
+static void JRFCheckFloatingScale(UIView *dock, SBIconListView *list, NSUInteger perPage, JRFDockState *state) {
+	if (!state.floatingSizeCheck) return;
+	state.floatingSizeCheck = NO;
+	if (![dock respondsToSelector:@selector(iconContentScale)] || ![dock respondsToSelector:@selector(iconContentScaleForNumberOfUserIcons:)]) return;
+	NSUInteger onPage = MAX((NSUInteger)1, MIN(JRFRealIconCount(list), perPage));
+	SBFloatingDockView *floating = (SBFloatingDockView *)dock;
+	double current = [floating iconContentScale];
+	double wanted = [floating iconContentScaleForNumberOfUserIcons:onPage];
+	if (!(wanted > 0) || !(current > 0) || fabs(current - wanted) <= wanted * 0.03) return;
+	static CFTimeInterval windowStart = 0;
+	static NSUInteger requests = 0;
+	CFTimeInterval now = CACurrentMediaTime();
+	if (now - windowStart > 60.0) {
+		windowStart = now;
+		requests = 0;
+	}
+	if (requests >= 3) return;
+	requests++;
+	id controller = [floating respondsToSelector:@selector(delegate)] ? [floating delegate] : nil;
+	SEL resize = NSSelectorFromString(@"_resizeDockForChangedNumberOfIconsAnimated:");
+	Method method = controller ? class_getInstanceMethod([controller class], resize) : NULL;
+	char argument[8] = { 0 };
+	if (method) method_getArgumentType(method, 2, argument, sizeof(argument));
+	BOOL canResize = method && (argument[0] == 'B' || argument[0] == 'c');
+	JRFDiagEvent(@"The floating dock's apps were drawn at %.3f, a full page is %.3f: %@", current, wanted,
+		canResize ? @"asked it to size itself again" : @"laying it out again");
+	__weak UIView *weakDock = dock;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (!JRFActive()) return;
+		if (canResize) ((void (*)(id, SEL, BOOL))objc_msgSend)(controller, resize, NO);
+		[weakDock setNeedsLayout];
+	});
+}
+
+static void JRFLayoutFloatingInner(UIView *dock, SBIconListView *list, JRFDockState *state) {
+	// 1. The row: one page is the stock row, and the row runs through every page.
+	SBIconListGridLayoutConfiguration *config = JRFLayoutConfigurationForList(list);
+	BOOL configChanged = config ? JRFPatchFloatingConfiguration(config) : NO;
+	NSUInteger perPage = gFloatingPerPage;
+	if (perPage < 2 || perPage > JRFMaxSlotsPerPage) return; // not a one-row floating dock: leave it alone
+
+	// 2. Move the list into the pager (as with the iPhone dock).
+	if (list.superview != state.scrollView) {
+		UIView *parent = list.superview;
+		if (!parent) return;
+		if (JRFRateExceeded(&gTakeoverRate, JRFMaxTakeoversPer10Seconds, 10.0)) {
+			JRFTrip(@"SpringBoard kept moving the floating dock's apps back out of the pages", [NSString stringWithFormat:
+				@"The floating dock list was taken over more than %d times in 10 seconds (last from %@).",
+				JRFMaxTakeoversPer10Seconds, NSStringFromClass([parent class])]);
+			return;
+		}
+		SBIconListView *previous = state.listView;
+		if (previous && previous != list && previous.superview == state.scrollView) [previous removeFromSuperview]; // SpringBoard replaced it
+		state.hostView = parent;
+		if (state.clipView.superview != parent) [parent insertSubview:state.clipView aboveSubview:list];
+		state.stockListFrame = list.frame;
+		state.hasStockFrame = YES;
+		[state.scrollView addSubview:list];
+		state.listView = list;
+		JRFWeakBox *box = [JRFWeakBox new];
+		box.object = state;
+		objc_setAssociatedObject(list, JRFListStateKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		state.appliedListFrame = CGRectNull;
+		state.floatingSizeCheck = YES;
+		JRFDiagEvent(@"Took over the floating dock's apps (%@ in %@), stock frame %@", NSStringFromClass([list class]),
+			NSStringFromClass([parent class]), NSStringFromCGRect(state.stockListFrame));
+	} else if (!JRFRectsClose(list.frame, state.appliedListFrame)) {
+		// SpringBoard just sized the list for one row.
+		state.stockListFrame = list.frame;
+		state.hasStockFrame = YES;
+	}
+	UIView *host = state.hostView;
+	CGRect stock = state.stockListFrame;
+	if (!host || !(stock.size.width > 1) || !(stock.size.height > 1) || !isfinite(stock.origin.x) || !isfinite(stock.origin.y)) {
+		JRFApplySinglePageFallback(host ?: dock, list, state);
+		return;
+	}
+	state.floating = YES;
+	state.forSnapshot = NO;
+	if (!state.horizontal) {
+		state.horizontal = YES;
+		state.didPlaceInitialPage = NO;
+	}
+	JRFNoteDockModel([list model]);
+	JRFRaiseDockModelStorage([list model]);
+	if (gFloatingPageSizeChanged) {
+		gFloatingPageSizeChanged = NO;
+		state.floatingSizeCheck = YES;
+	}
+	JRFCheckFloatingScale(dock, list, perPage, state);
+
+	// 3. A page is the list's own stretch of the floating dock. SpringBoard centres a row of apps in it: each app
+	//    view keeps its size and draws its picture at the dock's scale, with the dock's gap between pictures.
+	CGFloat screenScale = JRFScreenScale(dock);
+	double contentScale = [dock respondsToSelector:@selector(iconContentScale)] ? [(SBFloatingDockView *)dock iconContentScale] : 1.0;
+	if (!(contentScale > 0.05 && contentScale <= 4.0)) contentScale = 1.0;
+	CGSize viewSize = JRFIconViewSize(list);
+	CGFloat viewLength = viewSize.width;
+	CGFloat picture = viewLength * (CGFloat)contentScale;
+	double gapValue = [dock respondsToSelector:@selector(interIconSpacing)] ? [(SBFloatingDockView *)dock interIconSpacing] : 0;
+	CGFloat gap = (gapValue >= 0 && gapValue < 200) ? (CGFloat)gapValue : 0;
+	CGFloat pageWidth = stock.size.width, height = stock.size.height;
+	CGFloat pitch = picture + gap;
+	BOOL geometryChanged = !state.geometryValid || state.iconsPerPage != perPage || fabs(state.pageLength - JRFRoundToPixel(pageWidth, screenScale)) > 0.25 ||
+	                       fabs(state.pitch - pitch) > 0.01 || fabs(state.visualIconLength - picture) > 0.01 || fabs(state.iconLength - viewLength) > 0.01 ||
+	                       fabs(state.measuredSize.height - height) > 0.25;
+	if (geometryChanged) {
+		CGFloat y = JRFRoundToPixel((height - viewSize.height) / 2.0, screenScale);
+		CGFloat inset = (viewLength - picture) / 2.0; // from an app view's edge to its picture
+		for (NSUInteger count = 1; count <= perPage; count++) {
+			CGFloat left = (pageWidth - (count * picture + (count - 1) * gap)) / 2.0;
+			for (NSUInteger slot = 0; slot < count; slot++) {
+				state->_slotOrigins[count][slot] = CGPointMake(JRFRoundToPixel(left + slot * pitch - inset, screenScale), y);
+			}
+		}
+		if (state.geometryValid && state.iconsPerPage == perPage) state.needsOffsetAlignment = YES;
+		state.pitch = pitch;
+		state.iconLength = viewLength;
+		state.visualIconLength = picture;
+		state.pageZero = 0;
+		state.listShift = 0;
+		state.pageLength = JRFRoundToPixel(pageWidth, screenScale);
+		state.measuredSize = stock.size;
+		state.measured = YES;
+		state.homeAligned = NO;
+		JRFDiagSet(@"floating dock pages", [NSString stringWithFormat:@"%lu apps a page, page %.2f x %.2f pt, app view %.1f pt, picture %.2f pt (scale %.3f), gap %.2f pt",
+			(unsigned long)perPage, pageWidth, height, viewLength, picture, contentScale, gap]);
+		JRFDiagSet(@"dock positions, full page", JRFDescribeOrigins(state->_slotOrigins[perPage], perPage, YES));
+	}
+	if (!(state.pageLength > 1) || !(viewLength > 1) || !(picture > 1)) {
+		JRFDiagEvent(@"Couldn't work out the floating dock's pages; showing a single page");
+		JRFApplySinglePageFallback(host, list, state);
+		return;
+	}
+	state.iconsPerPage = perPage;
+	state.maxPages = gPages;
+	state.geometryValid = YES;
+	gDockOperating = YES;
+
+	// 4. Frames: the clip is the list's own stretch of the floating dock; the list runs through every page.
+	CGRect clipFrame = stock;
+	CGRect scrollFrame = CGRectMake(0, 0, state.pageLength, height);
+	CGRect listFrame = CGRectMake(0, 0, gPages * state.pageLength, height);
+	BOOL framesChanged = !JRFRectsClose(state.clipView.frame, clipFrame) ||
+	                     !JRFRectsClose(state.scrollView.frame, scrollFrame) ||
+	                     !JRFRectsClose(state.appliedListFrame, listFrame);
+	// Only set what differs: setting geometry that hasn't changed can still invalidate layout.
+	if (!JRFRectsClose(state.clipView.frame, clipFrame)) state.clipView.frame = clipFrame;
+	if (!JRFRectsClose(state.scrollView.frame, scrollFrame)) state.scrollView.frame = scrollFrame;
+	if (!JRFRectsClose(list.frame, listFrame)) list.frame = listFrame;
+	state.appliedListFrame = list.frame;
+	if (!state.scrollView.scrollEnabled) state.scrollView.scrollEnabled = YES;
+
+	// Round the clip like the floating dock's background, so apps slide under its curved ends.
+	UIView *background = JRFDockBackground(dock);
+	CGFloat radius = background.layer.cornerRadius;
+	if (!(radius > 0) && [dock respondsToSelector:@selector(maximumDockContinuousCornerRadius)]) {
+		radius = (CGFloat)[(SBFloatingDockView *)dock maximumDockContinuousCornerRadius];
+	}
+	radius = (radius > 0 && isfinite(radius)) ? MIN(radius, height / 2.0) : 0;
+	if (fabs(state.clipView.layer.cornerRadius - radius) > 0.01) state.clipView.layer.cornerRadius = radius;
+	NSString *curve = background.layer.cornerCurve;
+	if (curve && ![state.clipView.layer.cornerCurve isEqualToString:curve]) state.clipView.layer.cornerCurve = curve;
+
+	JRFEnsureVisibleColumns(list, perPage * gPages);
+	[state refreshPagesAnimated:NO];
+	JRFLayoutPageControl(state);
+
+	if (configChanged || framesChanged || geometryChanged) {
+		state.needsLayoutCheck = YES;
+		(void)[list layoutMetrics];
+		[list layoutIconsNow];
+		JRFDiagSet(@"floating dock frames", [NSString stringWithFormat:@"host %@, stock list %@, clip %@, pager %@, list %@",
+			NSStringFromClass([host class]), NSStringFromCGRect(stock), NSStringFromCGRect(clipFrame),
+			NSStringFromCGRect(scrollFrame), NSStringFromCGRect(listFrame)]);
+		static BOOL wroteFirstLayout = NO;
+		if (!wroteFirstLayout) {
+			wroteFirstLayout = YES;
+			JRFDiagEvent(@"Floating dock laid out: %lu pages x %lu apps, page %.1f pt", (unsigned long)gPages, (unsigned long)perPage, state.pageLength);
+			JRFDiagWrite(); // right away, so the report has it whatever happens next
+		}
+	}
+}
+
+static void JRFLayoutFloatingDock(UIView *dock) {
+	if (!JRFActive()) return;
+	SBIconListView *list = JRFFloatingUserList(dock);
+	if (!list) return;
+	JRFDockState *state = JRFStateForDock(dock, YES);
+	if (state.inLayout) return;
+	state.inLayout = YES;
+	JRFLayoutFloatingInner(dock, list, state);
+	state.inLayout = NO;
+}
+
 // How many apps' worth of positions a page uses. The first page is the stock dock, which centres fewer
 // apps; later pages fill from the left, like Home Screen pages, so their apps sit under the first columns.
 static NSUInteger JRFPageLayoutCount(JRFDockState *state, NSUInteger page, NSUInteger appsOnPage) {
@@ -2005,7 +2316,11 @@ static void JRFCheckIconLayout(JRFDockState *state, SBIconListView *list) {
 	}
 	if (!first) return;
 	state.needsLayoutCheck = NO;
-	if (state.dockView) state.iconBottom = CGRectGetMaxY([list convertRect:first.frame toView:state.dockView]);
+	if (state.dockView) {
+		CGRect frame = [list convertRect:first.frame toView:state.dockView];
+		CGFloat drawnSmaller = MAX((CGFloat)0, (state.iconLength - JRFVisualIconLength(state)) / 2.0);
+		state.iconBottom = CGRectGetMaxY(frame) - drawnSmaller;
+	}
 
 	NSMutableArray *placed = [NSMutableArray array];
 	for (UIView *view in JRFIconViews(list)) {
@@ -2214,9 +2529,9 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 
 - (id)layoutForIconLocation:(NSString *)iconLocation {
 	id layout = %orig;
-	if ([iconLocation isKindOfClass:[NSString class]] && [iconLocation isEqualToString:JRFDockIconLocation] &&
-	    [layout respondsToSelector:@selector(layoutConfiguration)]) {
-		JRFPatchDockConfiguration([layout layoutConfiguration]);
+	if ([iconLocation isKindOfClass:[NSString class]] && [layout respondsToSelector:@selector(layoutConfiguration)]) {
+		if ([iconLocation isEqualToString:JRFDockIconLocation]) JRFPatchDockConfiguration([layout layoutConfiguration]);
+		else if ([iconLocation isEqualToString:JRFFloatingDockIconLocation]) JRFPatchFloatingConfiguration([layout layoutConfiguration]);
 	}
 	return layout;
 }
@@ -2319,7 +2634,7 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 
 - (BOOL)allowsAddingIconCount:(NSUInteger)count {
 	if (%orig) return YES;
-	if (!JRFActive()) return NO;
+	if (!JRFActive() || !JRFIsDockModel([self model])) return NO;
 	// Up to 4 apps per page, on as many pages as are set up.
 	return JRFIconCount(self) + count <= JRFDockCapacity();
 }
@@ -2341,7 +2656,7 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 	CGSize spacing = %orig;
 	JRFDockState *state = JRFStateForListView(self);
 	if (state.geometryValid && !JRFStockQueryActive() && JRFActive()) {
-		CGFloat gap = MAX((CGFloat)0, state.pitch - state.iconLength);
+		CGFloat gap = JRFIconGap(state);
 		if (state.horizontal) spacing.width = gap;
 		else spacing.height = gap;
 	}
@@ -2352,7 +2667,7 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 	CGSize spacing = %orig;
 	JRFDockState *state = JRFStateForListView(self);
 	if (state.geometryValid && !JRFStockQueryActive() && JRFActive()) {
-		CGFloat gap = MAX((CGFloat)0, state.pitch - state.iconLength);
+		CGFloat gap = JRFIconGap(state);
 		if (state.horizontal) spacing.width = gap;
 		else spacing.height = gap;
 	}
@@ -2916,11 +3231,88 @@ static void JRFScheduleFloatingDockSurvey(UIView *dock) {
 	});
 }
 
-%group FloatingDockSurvey
+%group FloatingDock
 %hook SBFloatingDockView
 - (void)layoutSubviews {
+	if (!JRFActive()) {
+		%orig;
+		JRFScheduleFloatingDockSurvey((UIView *)self);
+		return;
+	}
+	static JRFRate rate;
+	if (JRFRateExceeded(&rate, JRFMaxDockLayoutsPerSecond, 1.0)) {
+		JRFTrip(@"the floating dock kept being laid out again and again (a layout loop)",
+			[NSString stringWithFormat:@"More than %d floating dock layouts in one second.", JRFMaxDockLayoutsPerSecond]);
+		%orig;
+		return;
+	}
+	gDockLayoutDepth++;
 	%orig;
+	JRFLayoutFloatingDock((UIView *)self);
+	gDockLayoutDepth--;
 	JRFScheduleFloatingDockSurvey((UIView *)self);
+}
+%end
+%end
+
+// The floating dock draws its apps smaller the more it holds. Apps past the first page don't count: they're on
+// later pages, so the apps keep the size of a full page.
+%group FloatingDockScale
+%hook SBFloatingDockView
+- (double)iconContentScaleForNumberOfUserIcons:(unsigned long long)count {
+	NSUInteger perPage = gFloatingPerPage;
+	if (JRFActive() && perPage > 0 && [NSThread isMainThread]) {
+		NSUInteger apps = JRFRealIconCount(JRFFloatingUserList((UIView *)self));
+		if (apps > perPage && count >= apps) count -= (apps - perPage);
+	}
+	return %orig(count);
+}
+%end
+%end
+
+// While an app is dragged over a full page, SpringBoard would widen the dock for one more: the next page is
+// that room instead.
+%group FloatingDockSpaces
+%hook SBFloatingDockView
+- (unsigned long long)minimumUserIconSpaces {
+	unsigned long long spaces = %orig;
+	NSUInteger perPage = gFloatingPerPage;
+	return (JRFActive() && perPage > 0 && spaces > perPage) ? perPage : spaces;
+}
+%end
+%end
+
+// While the floating dock works out its size, it sees one page of apps at most (see FloatingModelScope).
+%group FloatingDockMetrics
+%hook SBFloatingDockView
+- (void)getMetrics:(void *)metrics forBounds:(CGRect)bounds {
+	if (!JRFActive() || ![NSThread isMainThread]) {
+		%orig;
+		return;
+	}
+	gFloatingMetricsDepth++;
+	%orig;
+	gFloatingMetricsDepth--;
+}
+%end
+%end
+
+%group FloatingModelScope
+%hook SBIconListModel
+- (NSUInteger)numberOfIcons {
+	NSUInteger count = %orig;
+	NSUInteger perPage = gFloatingPerPage;
+	if (gFloatingMetricsDepth > 0 && perPage > 0 && count > perPage && [NSThread isMainThread] && JRFIsDockModel(self)) return perPage;
+	return count;
+}
+
+- (NSArray *)icons {
+	NSArray *icons = %orig;
+	NSUInteger perPage = gFloatingPerPage;
+	if (gFloatingMetricsDepth > 0 && perPage > 0 && icons.count > perPage && [NSThread isMainThread] && JRFIsDockModel(self)) {
+		return [icons subarrayWithRange:NSMakeRange(0, perPage)];
+	}
+	return icons;
 }
 %end
 %end
@@ -2933,6 +3325,10 @@ static void JRFPrefsChanged(CFNotificationCenterRef center, void *observer, CFSt
 		JRFDiagSet(@"transition", JRFTransitionNames()[gTransition]);
 		if (!JRFActive()) return;
 		for (JRFDockState *state in gDockStates.allObjects) {
+			if (state.floating && state.listView) {
+				SBIconListGridLayoutConfiguration *config = JRFLayoutConfigurationForList(state.listView);
+				if (config) JRFPatchFloatingConfiguration(config); // a new page size, if it changed
+			}
 			if (!gFlipWhileDragging) [state cancelEdgePaging];
 			[state applyTransition]; // the new transition from the next move (or none, with Scroll)
 			[state refreshPagesAnimated:YES];
@@ -2944,6 +3340,24 @@ static void JRFPrefsChanged(CFNotificationCenterRef center, void *observer, CFSt
 
 static BOOL JRFHasMethod(Class cls, SEL selector) {
 	return cls && class_getInstanceMethod(cls, selector) != NULL;
+}
+
+// Whether an instance method returns one of `types` (Objective-C type codes), so a hook's signature matches.
+static BOOL JRFReturnTypeIs(Class cls, SEL selector, const char *types) {
+	Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+	if (!method) return NO;
+	char type[64] = { 0 };
+	method_getReturnType(method, type, sizeof(type));
+	return type[0] && strchr(types, type[0]) != NULL;
+}
+
+// Whether argument `index` (2 is the first after self and _cmd) starts with one of `types`.
+static BOOL JRFArgumentTypeIs(Class cls, SEL selector, unsigned int index, const char *types) {
+	Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+	if (!method || method_getNumberOfArguments(method) <= index) return NO;
+	char type[64] = { 0 };
+	method_getArgumentType(method, index, type, sizeof(type));
+	return type[0] && strchr(types, type[0]) != NULL;
 }
 
 #pragma mark - Freeze watchdog
@@ -3254,9 +3668,27 @@ static void JRFStartFreezeWatchdog(void) {
 			%init(IconLaunch);
 			[installed addObject:@"app launch (icons only)"];
 		}
-		if (JRFHasMethod(objc_getClass("SBFloatingDockView"), @selector(layoutSubviews))) {
-			%init(FloatingDockSurvey);
-			[installed addObject:@"floating dock survey"];
+		Class floatingDock = objc_getClass("SBFloatingDockView");
+		if (JRFHasMethod(floatingDock, @selector(layoutSubviews))) {
+			%init(FloatingDock);
+			[installed addObject:@"floating dock"];
+			SEL scale = @selector(iconContentScaleForNumberOfUserIcons:);
+			if (JRFReturnTypeIs(floatingDock, scale, "d") && JRFArgumentTypeIs(floatingDock, scale, 2, "Qq")) {
+				%init(FloatingDockScale);
+				[installed addObject:@"floating dock app size"];
+			}
+			if (JRFReturnTypeIs(floatingDock, @selector(minimumUserIconSpaces), "Qq")) {
+				%init(FloatingDockSpaces);
+				[installed addObject:@"floating dock room"];
+			}
+			SEL metrics = @selector(getMetrics:forBounds:);
+			if (JRFReturnTypeIs(floatingDock, metrics, "v") && JRFArgumentTypeIs(floatingDock, metrics, 2, "^") &&
+			    JRFArgumentTypeIs(floatingDock, metrics, 3, "{") && JRFReturnTypeIs(model, @selector(numberOfIcons), "Qq") &&
+			    JRFReturnTypeIs(model, @selector(icons), "@")) {
+				%init(FloatingDockMetrics);
+				%init(FloatingModelScope);
+				[installed addObject:@"floating dock size"];
+			}
 		}
 		JRFDiagSet(@"optional hooks", [installed componentsJoinedByString:@", "]);
 		JRFDiagSet(@"has iconCoordinateForIndex:metrics:", JRFYesNo(JRFHasMethod(dockList, @selector(iconCoordinateForIndex:metrics:))));
