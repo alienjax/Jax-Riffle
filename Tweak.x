@@ -44,7 +44,7 @@
 #endif
 #import "Transitions.h"
 
-#define JRFVersion @"0.3.13"
+#define JRFVersion @"0.3.14"
 #define JRFPrefsDomain @"com.alienjax.riffle"
 #define JRFPrefsChangedNotification "com.alienjax.riffle/ReloadPrefs"
 #define JRFDockBackupPath @"/var/mobile/Library/Preferences/com.alienjax.riffle.dock-backup.plist"
@@ -2288,6 +2288,7 @@ static void JRFCorrectIconPositions(JRFDockState *state, SBIconListView *list) {
 		CGPoint origin = JRFSlotOrigin(state, count, index);
 		CGSize size = view.bounds.size;
 		CGPoint center = CGPointMake(origin.x + size.width / 2.0, origin.y + size.height / 2.0);
+		if (state.floating) center.y = view.center.y; // SpringBoard's own height for the floating dock's row
 		if (fabs(view.center.x - center.x) > 0.5 || fabs(view.center.y - center.y) > 0.5) {
 			view.center = center;
 			moved++;
@@ -2516,13 +2517,22 @@ static NSDictionary *JRFRestoreEvictedDockIcons(NSDictionary *state) {
 
 #pragma mark - Hooks (all through Substrate)
 
-static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinate, NSUInteger count, CGPoint original) {
+static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinate, NSUInteger count, CGPoint original, id metrics) {
 	JRFDockState *state = JRFStateForListView(list);
 	if (!state.geometryValid || JRFStockQueryActive() || !JRFActive()) return original;
 	NSInteger index = JRFIndexForCoordinate(coordinate);
 	if (index < 0 || (NSUInteger)index >= state.iconsPerPage * state.maxPages) return original;
 	state.originHits++;
-	return JRFSlotOrigin(state, count, (NSUInteger)index);
+	CGPoint origin = JRFSlotOrigin(state, count, (NSUInteger)index);
+	if (state.floating) {
+		// The floating dock asks where an app's picture goes (drawn smaller than the app's view, which SpringBoard
+		// then centres on it), not the view. And SpringBoard's own height for the row is right: keep it.
+		CGFloat picture = JRFVisualIconLength(state);
+		CGSize *size = metrics ? JRFIvarPointer(metrics, "_iconSize", "{CGSize") : NULL;
+		if (size && size->width > 1 && isfinite(size->width)) picture = size->width;
+		origin = CGPointMake(origin.x + (state.iconLength - picture) / 2.0, original.y);
+	}
+	return origin;
 }
 
 %hook SBHDefaultIconListLayoutProvider
@@ -2769,7 +2779,7 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 %hook SBDockIconListView
 - (CGPoint)originForIconAtCoordinate:(JRFIconCoordinate)coordinate numberOfIcons:(NSUInteger)numberOfIcons {
 	CGPoint origin = %orig;
-	return JRFPlacedOrigin(self, coordinate, numberOfIcons ?: JRFIconCount(self), origin);
+	return JRFPlacedOrigin(self, coordinate, numberOfIcons ?: JRFIconCount(self), origin, nil);
 }
 %end
 %end
@@ -2779,7 +2789,7 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 %hook SBDockIconListView
 - (CGPoint)originForIconAtCoordinate:(JRFIconCoordinate)coordinate metrics:(id)metrics {
 	CGPoint origin = %orig;
-	return JRFPlacedOrigin(self, coordinate, JRFIconCount(self), origin);
+	return JRFPlacedOrigin(self, coordinate, JRFIconCount(self), origin, metrics);
 }
 %end
 %end
