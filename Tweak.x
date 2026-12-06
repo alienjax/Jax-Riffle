@@ -44,7 +44,7 @@
 #endif
 #import "Transitions.h"
 
-#define JRFVersion @"0.3.12"
+#define JRFVersion @"0.3.13"
 #define JRFPrefsDomain @"com.alienjax.riffle"
 #define JRFPrefsChangedNotification "com.alienjax.riffle/ReloadPrefs"
 #define JRFDockBackupPath @"/var/mobile/Library/Preferences/com.alienjax.riffle.dock-backup.plist"
@@ -1377,10 +1377,10 @@ static void JRFLayoutPageControl(JRFDockState *state) {
 	CGRect platter = JRFPlatterFrame(dock, dock);
 	CGFloat bottom = CGRectIsNull(platter) ? CGRectGetMaxY(dock.bounds) : CGRectGetMaxY(platter);
 	CGFloat centerY = bottom - 8.0;
-	if (state.iconBottom > 0 && bottom - state.iconBottom > 6.0) {
+	if (state.floating) {
+		centerY = bottom + 7.0; // the floating dock fits snugly around its apps: the dots go just under it
+	} else if (state.iconBottom > 0 && bottom - state.iconBottom > 6.0) {
 		centerY = state.iconBottom + MIN((CGFloat)10.0, (bottom - state.iconBottom) / 2.0);
-	} else if (state.floating) {
-		centerY = bottom + 6.0; // the floating dock's apps fill it: just under it instead
 	}
 	CGRect clip = [state.clipView.superview convertRect:state.clipView.frame toView:dock];
 	CGSize size = [dots sizeForNumberOfPages:(NSInteger)state.pagesShown];
