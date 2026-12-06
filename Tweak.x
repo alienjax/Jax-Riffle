@@ -24,6 +24,8 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach-o/dyld.h>
 #import <sys/utsname.h>
 #import <mach/mach.h>
 #import <mach-o/loader.h>
@@ -40,7 +42,7 @@
 #endif
 #import "Transitions.h"
 
-#define JRFVersion @"0.3.10"
+#define JRFVersion @"0.3.11"
 #define JRFPrefsDomain @"com.alienjax.riffle"
 #define JRFPrefsChangedNotification "com.alienjax.riffle/ReloadPrefs"
 #define JRFDockBackupPath @"/var/mobile/Library/Preferences/com.alienjax.riffle.dock-backup.plist"
@@ -2625,6 +2627,304 @@ static CGPoint JRFPlacedOrigin(SBIconListView *list, JRFIconCoordinate coordinat
 %end
 %end
 
+#pragma mark - Floating dock survey
+
+// FloatingDockXVI replaces the iPhone dock with the iPad's floating dock (SBFloatingDockView), which the tweak
+// doesn't page yet. To learn how that dock is built on a real phone, this records its views, app lists and sizes
+// in the diagnostics. It only reads: nothing about the floating dock is changed.
+
+static NSString *JRFClassChain(Class cls) {
+	NSMutableArray<NSString *> *names = [NSMutableArray array];
+	for (Class c = cls; c && names.count < 10; c = class_getSuperclass(c)) {
+		[names addObject:NSStringFromClass(c)];
+		if (c == [UIView class] || c == [UIViewController class] || c == [NSObject class]) break;
+	}
+	return [names componentsJoinedByString:@" : "];
+}
+
+static NSString *JRFMethodNames(Class cls) {
+	unsigned int count = 0;
+	Method *methods = class_copyMethodList(cls, &count);
+	NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
+	for (unsigned int i = 0; i < count; i++) [names addObject:NSStringFromSelector(method_getName(methods[i]))];
+	free(methods);
+	[names sortUsingSelector:@selector(compare:)];
+	return [NSString stringWithFormat:@"%u: %@", count, [names componentsJoinedByString:@" "]];
+}
+
+static NSString *JRFIvarTypes(Class cls) {
+	unsigned int count = 0;
+	Ivar *ivars = class_copyIvarList(cls, &count);
+	NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:count];
+	for (unsigned int i = 0; i < count; i++) {
+		const char *name = ivar_getName(ivars[i]), *type = ivar_getTypeEncoding(ivars[i]);
+		[parts addObject:[NSString stringWithFormat:@"%s %s", name ?: "?", type ?: "?"]];
+	}
+	free(ivars);
+	return parts.count ? [parts componentsJoinedByString:@", "] : @"(none)";
+}
+
+static NSString *JRFDescribeValue(id value) {
+	if (!value || value == [NSNull null]) return @"nil";
+	if ([value isKindOfClass:[UIView class]]) {
+		UIView *view = value;
+		return [NSString stringWithFormat:@"%@ %@%@%@", NSStringFromClass([view class]), NSStringFromCGRect(view.frame),
+			view.hidden ? @" hidden" : @"", view.alpha < 0.99 ? [NSString stringWithFormat:@" alpha %.2f", view.alpha] : @""];
+	}
+	if ([value isKindOfClass:[NSNumber class]]) return [value description];
+	if ([value isKindOfClass:[NSString class]]) return [value length] > 120 ? [[value substringToIndex:120] stringByAppendingString:@"…"] : value;
+	if ([value isKindOfClass:[NSValue class]]) {
+		const char *type = [value objCType];
+		if (strncmp(type, "{CGRect=", 8) == 0) return NSStringFromCGRect([value CGRectValue]);
+		if (strncmp(type, "{CGSize=", 8) == 0) return NSStringFromCGSize([value CGSizeValue]);
+		if (strncmp(type, "{CGPoint=", 9) == 0) return NSStringFromCGPoint([value CGPointValue]);
+		if (strncmp(type, "{UIEdgeInsets=", 14) == 0) return NSStringFromUIEdgeInsets([value UIEdgeInsetsValue]);
+		NSUInteger size = 0;
+		NSGetSizeAndAlignment(type, &size, NULL);
+		if (strstr(type, "=SS}") && size == sizeof(JRFGridSize)) {
+			JRFGridSize grid = { 0, 0 };
+			[value getValue:&grid size:sizeof(grid)];
+			return [NSString stringWithFormat:@"%u x %u", grid.columns, grid.rows];
+		}
+		return [NSString stringWithFormat:@"(%s)", type];
+	}
+	if ([value isKindOfClass:[NSArray class]] || [value isKindOfClass:[NSSet class]] || [value isKindOfClass:[NSOrderedSet class]] ||
+	    [value isKindOfClass:[NSDictionary class]]) {
+		return [NSString stringWithFormat:@"%@ (%lu)", NSStringFromClass([value class]), (unsigned long)[value count]];
+	}
+	NSString *text = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+	return text.length > 300 ? [[text substringToIndex:300] stringByAppendingString:@"…"] : text;
+}
+
+// Every instance variable a class declares itself, with its value where it's a plain one.
+static NSString *JRFIvarValues(id object, Class cls) {
+	if (!object || !cls) return @"(none)";
+	unsigned int count = 0;
+	Ivar *ivars = class_copyIvarList(cls, &count);
+	NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:count];
+	for (unsigned int i = 0; i < count; i++) {
+		const char *name = ivar_getName(ivars[i]), *type = ivar_getTypeEncoding(ivars[i]);
+		if (!name || !type) continue;
+		uint8_t *where = (uint8_t *)(__bridge void *)object + ivar_getOffset(ivars[i]);
+		NSString *value;
+		switch (type[0]) {
+			case '@': value = JRFDescribeValue(object_getIvar(object, ivars[i])); break;
+			case 'd': value = [NSString stringWithFormat:@"%g", *(double *)where]; break;
+			case 'f': value = [NSString stringWithFormat:@"%g", *(float *)where]; break;
+			case 'q': value = [NSString stringWithFormat:@"%lld", *(long long *)where]; break;
+			case 'Q': value = [NSString stringWithFormat:@"%llu", *(unsigned long long *)where]; break;
+			case 'i': value = [NSString stringWithFormat:@"%d", *(int *)where]; break;
+			case 'I': value = [NSString stringWithFormat:@"%u", *(unsigned int *)where]; break;
+			case 'B': case 'c': case 'C': value = [NSString stringWithFormat:@"%d", (int)*(int8_t *)where]; break;
+			case '{':
+				if (strncmp(type, "{CGRect=", 8) == 0) value = NSStringFromCGRect(*(CGRect *)where);
+				else if (strncmp(type, "{CGSize=", 8) == 0) value = NSStringFromCGSize(*(CGSize *)where);
+				else if (strncmp(type, "{CGPoint=", 9) == 0) value = NSStringFromCGPoint(*(CGPoint *)where);
+				else if (strncmp(type, "{UIEdgeInsets=", 14) == 0 || strncmp(type, "{NSDirectionalEdgeInsets=", 25) == 0)
+					value = NSStringFromUIEdgeInsets(*(UIEdgeInsets *)where);
+				else if (strstr(type, "=SS}") && strlen(type) < 40) value = [NSString stringWithFormat:@"%u x %u", ((JRFGridSize *)where)->columns, ((JRFGridSize *)where)->rows];
+				else value = [NSString stringWithFormat:@"(%s)", type];
+				break;
+			default: value = [NSString stringWithFormat:@"(%s)", type]; break;
+		}
+		[parts addObject:[NSString stringWithFormat:@"%s = %@", name, value]];
+	}
+	free(ivars);
+	return parts.count ? [parts componentsJoinedByString:@"; "] : @"(none)";
+}
+
+// The values of whichever of these plain getters (no arguments) the object has.
+static NSString *JRFGetterValues(id object, NSArray<NSString *> *keys) {
+	NSMutableArray<NSString *> *parts = [NSMutableArray array];
+	for (NSString *key in keys) {
+		SEL selector = NSSelectorFromString(key);
+		if (![object respondsToSelector:selector]) continue;
+		NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+		if (signature.numberOfArguments != 2 || signature.methodReturnLength == 0) continue;
+		NSString *value;
+		@try {
+			value = JRFDescribeValue([object valueForKey:key]);
+		} @catch (NSException *exception) {
+			value = @"(threw)";
+		}
+		[parts addObject:[NSString stringWithFormat:@"%@ = %@", key, value]];
+	}
+	return parts.count ? [parts componentsJoinedByString:@"; "] : @"(none)";
+}
+
+static void JRFDescribeTree(UIView *view, NSUInteger depth, NSUInteger maxDepth, NSMutableArray<NSString *> *lines) {
+	if (lines.count >= 150) return;
+	NSString *indent = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+	[lines addObject:[NSString stringWithFormat:@"%@%@%@", indent, JRFDescribeValue(view),
+		view.subviews.count ? [NSString stringWithFormat:@" [%lu]", (unsigned long)view.subviews.count] : @""]];
+	Class iconViewClass = objc_getClass("SBIconView");
+	if (depth >= maxDepth || (iconViewClass && [view isKindOfClass:iconViewClass])) return;
+	for (UIView *subview in view.subviews) JRFDescribeTree(subview, depth + 1, maxDepth, lines);
+}
+
+static void JRFCollectIconLists(UIView *view, NSUInteger depth, NSMutableArray<UIView *> *lists) {
+	Class listClass = objc_getClass("SBIconListView");
+	for (UIView *subview in view.subviews) {
+		if (listClass && [subview isKindOfClass:listClass]) [lists addObject:subview];
+		else if (depth > 0) JRFCollectIconLists(subview, depth - 1, lists);
+	}
+}
+
+static NSString *JRFDescribeFloatingList(SBIconListView *list, UIView *dock) {
+	NSMutableArray<NSString *> *parts = [NSMutableArray array];
+	[parts addObject:JRFClassChain([list class])];
+	[parts addObject:[NSString stringWithFormat:@"frame in floating dock %@, Riffle treats it as the dock's list: %@",
+		NSStringFromCGRect([list convertRect:list.bounds toView:dock]), JRFYesNo(JRFIsDockListView(list))]];
+	NSArray<NSString *> *listKeys = @[ @"iconLocation", @"layoutOrientation", @"orientation", @"iconSpacing", @"effectiveIconSpacing",
+		@"alignmentIconSize", @"iconContentScale", @"layoutInsets", @"additionalLayoutInsets", @"iconsInRowForSpacingCalculation",
+		@"automaticallyAdjustsLayoutMetricsToFit", @"isEditing", @"maximumIconCount", @"visibleColumnRange" ];
+	[parts addObject:[@"with Riffle: " stringByAppendingString:JRFGetterValues(list, listKeys)]];
+	id model = [list respondsToSelector:@selector(model)] ? [list model] : nil;
+	if (model) {
+		[parts addObject:[NSString stringWithFormat:@"model %@, Riffle's dock model: %@, with Riffle: %@", NSStringFromClass([model class]),
+			JRFYesNo(JRFIsDockModel(model)), JRFGetterValues(model, @[ @"numberOfIcons", @"maxNumberOfIcons", @"gridSize", @"isFull" ])]];
+	}
+	gStockQueryDepth++; // as SpringBoard alone would answer
+	@try {
+		[parts addObject:[@"stock: " stringByAppendingString:JRFGetterValues(list, @[ @"automaticallyAdjustsLayoutMetricsToFit" ])]];
+		if (model) [parts addObject:[@"stock model: " stringByAppendingString:JRFGetterValues(model, @[ @"maxNumberOfIcons", @"gridSize" ])]];
+	} @finally {
+		gStockQueryDepth--;
+	}
+	id layout = [list respondsToSelector:@selector(layout)] ? [list layout] : nil;
+	id config = [layout respondsToSelector:@selector(layoutConfiguration)] ? [layout layoutConfiguration] : nil;
+	if (layout) [parts addObject:[NSString stringWithFormat:@"layout %@, grid: %@", NSStringFromClass([layout class]),
+		config ? JRFGetterValues(config, @[ @"numberOfPortraitColumns", @"numberOfPortraitRows", @"numberOfLandscapeColumns", @"numberOfLandscapeRows" ]) : @"(none)"]];
+	id metrics = [list respondsToSelector:@selector(layoutMetrics)] ? [list layoutMetrics] : nil;
+	if (metrics) [parts addObject:[NSString stringWithFormat:@"metrics %@: %@", NSStringFromClass([metrics class]), JRFIvarValues(metrics, [metrics class])]];
+	NSArray<UIView *> *apps = JRFIconViews(list);
+	NSMutableArray<NSString *> *frames = [NSMutableArray array];
+	for (UIView *app in apps) {
+		if (frames.count >= 16) break;
+		[frames addObject:NSStringFromCGRect([app.superview convertRect:app.frame toView:dock])];
+	}
+	[parts addObject:[NSString stringWithFormat:@"%lu app views, in the floating dock at: %@", (unsigned long)apps.count, [frames componentsJoinedByString:@" "]]];
+	return [parts componentsJoinedByString:@"\n    "];
+}
+
+static NSUInteger gFloatingSurveys = 0;
+
+static void JRFSurveyFloatingDock(UIView *dock) {
+	if (!gDiag || !dock.window || gFloatingSurveys >= 12) return;
+	NSMutableArray<UIView *> *lists = [NSMutableArray array];
+	JRFCollectIconLists(dock, 6, lists);
+	// Only when something changed since the last record.
+	NSString *where = NSStringFromClass([dock.window class]);
+	NSMutableString *signature = [NSMutableString stringWithFormat:@"%@ %@", where, NSStringFromCGRect([dock convertRect:dock.bounds toView:nil])];
+	for (UIView *list in lists) [signature appendFormat:@" | %@ %lu", NSStringFromCGRect(list.frame), (unsigned long)JRFIconViews((SBIconListView *)list).count];
+	static NSMutableDictionary<NSString *, NSString *> *lastSignatures;
+	if (!lastSignatures) lastSignatures = [NSMutableDictionary dictionary];
+	if ([lastSignatures[where] isEqualToString:signature]) return;
+	lastSignatures[where] = [signature copy];
+	gFloatingSurveys++;
+
+	NSString *prefix = [NSString stringWithFormat:@"floating dock in %@", where];
+	@try {
+		static BOOL classesRecorded = NO;
+		if (!classesRecorded) {
+			classesRecorded = YES;
+			for (NSString *name in @[ @"SBFloatingDockView", @"SBFloatingDockIconListView", @"SBFloatingDockViewController",
+			                          @"SBFloatingDockPlatterView", @"SBFloatingDockPlatterMetrics", @"SBFloatingDockController" ]) {
+				Class cls = objc_getClass(name.UTF8String);
+				if (!cls) {
+					JRFDiagSet([@"floating dock class " stringByAppendingString:name], @"(not found)");
+					continue;
+				}
+				NSMutableString *info = [NSMutableString stringWithString:JRFClassChain(cls)];
+				[info appendFormat:@"\n    ivars: %@", JRFIvarTypes(cls)];
+				if (![name hasSuffix:@"Metrics"]) [info appendFormat:@"\n    methods %@", JRFMethodNames(cls)];
+				if ([name isEqualToString:@"SBFloatingDockController"]) [info appendFormat:@"\n    class methods %@", JRFMethodNames(object_getClass(cls))];
+				JRFDiagSet([@"floating dock class " stringByAppendingString:name], info);
+			}
+			// Which tweaks are loaded (FloatingDockXVI among them), and whether SpringBoard thinks the floating dock is on.
+			NSMutableArray<NSString *> *tweaks = [NSMutableArray array];
+			for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+				const char *path = _dyld_get_image_name(i);
+				if (path && strstr(path, "/DynamicLibraries/")) [tweaks addObject:[@(path) lastPathComponent]];
+			}
+			JRFDiagSet(@"floating dock tweaks loaded", [tweaks componentsJoinedByString:@", "]);
+			Class controller = objc_getClass("SBFloatingDockController");
+			SEL supported = NSSelectorFromString(@"isFloatingDockSupported");
+			if ([controller respondsToSelector:supported]) {
+				BOOL on = ((BOOL (*)(id, SEL))objc_msgSend)(controller, supported);
+				JRFDiagSet(@"floating dock supported (SBFloatingDockController)", JRFYesNo(on));
+			}
+			UIScreen *screen = UIScreen.mainScreen;
+			JRFDiagSet(@"floating dock screen", [NSString stringWithFormat:@"%@ at %.0fx", NSStringFromCGSize(screen.bounds.size), screen.scale]);
+		}
+
+		NSMutableArray<NSString *> *ancestors = [NSMutableArray array];
+		for (UIView *up = dock.superview; up && ancestors.count < 8; up = up.superview) [ancestors addObject:NSStringFromClass([up class])];
+		JRFDiagSet([prefix stringByAppendingString:@" 1 view"], [NSString stringWithFormat:@"%@\n    %@ in the window, hidden %@, alpha %.2f\n    inside: %@",
+			JRFClassChain([dock class]), NSStringFromCGRect([dock convertRect:dock.bounds toView:nil]), JRFYesNo(dock.hidden), dock.alpha,
+			[ancestors componentsJoinedByString:@" < "]]);
+		NSArray<NSString *> *dockKeys = @[ @"mainPlatterView", @"platterView", @"backgroundView", @"userIconListView", @"recentIconListView",
+			@"suggestionsIconListView", @"dividerView", @"libraryPodIconView", @"contentHeight", @"interIconSpacing",
+			@"maximumInterIconSpacing", @"platterVerticalMargin", @"maximumDockContinuousCornerRadius", @"iconSize", @"layoutMetrics",
+			@"maximumPlatterWidth", @"maximumDockWidth", @"platterFrame", @"isUserIconListEmpty" ];
+		JRFDiagSet([prefix stringByAppendingString:@" 2 getters"], JRFGetterValues(dock, dockKeys));
+		NSMutableString *ivars = [NSMutableString stringWithString:JRFIvarValues(dock, [dock class])];
+		Class base = objc_getClass("SBFloatingDockView");
+		if (base && [dock class] != base && [dock isKindOfClass:base]) [ivars appendFormat:@"\n    SBFloatingDockView: %@", JRFIvarValues(dock, base)];
+		JRFDiagSet([prefix stringByAppendingString:@" 3 ivars"], ivars);
+		NSMutableArray<NSString *> *tree = [NSMutableArray array];
+		JRFDescribeTree(dock, 0, 6, tree);
+		JRFDiagSet([prefix stringByAppendingString:@" 4 views"], [@"\n    " stringByAppendingString:[tree componentsJoinedByString:@"\n    "]]);
+		for (NSUInteger i = 0; i < lists.count && i < 4; i++) {
+			JRFDiagSet([NSString stringWithFormat:@"%@ 5 app list %lu", prefix, (unsigned long)i + 1], JRFDescribeFloatingList((SBIconListView *)lists[i], dock));
+		}
+		UIResponder *responder = dock.nextResponder;
+		for (NSUInteger hops = 0; responder && hops < 8 && ![responder isKindOfClass:[UIViewController class]]; hops++) responder = responder.nextResponder;
+		if (responder) {
+			JRFDiagSet([prefix stringByAppendingString:@" 6 controller"], [NSString stringWithFormat:@"%@\n    %@\n    %@", JRFClassChain([responder class]),
+				JRFIvarValues(responder, [responder class]),
+				JRFGetterValues(responder, @[ @"userIconListView", @"suggestionsIconListView", @"maximumNumberOfIconsInDock", @"dockHeight",
+				                              @"preferredDockHeight", @"maximumDockContinuousCornerRadius", @"isPresentingFolder" ])]);
+		}
+		NSMutableArray<NSString *> *standard = [NSMutableArray array];
+		for (JRFDockState *state in gDockStates.allObjects) {
+			UIView *standardDock = state.dockView;
+			[standard addObject:[NSString stringWithFormat:@"%@ in %@, hidden %@, alpha %.2f, %@, pages %lu%@", NSStringFromClass([standardDock class]),
+				standardDock.window ? NSStringFromClass([standardDock.window class]) : @"no window", JRFYesNo(standardDock.hidden), standardDock.alpha,
+				NSStringFromCGRect(standardDock.frame), (unsigned long)state.pagesShown, state.forSnapshot ? @" (snapshot)" : @""]];
+		}
+		JRFDiagSet([prefix stringByAppendingString:@" 7 Riffle's docks"], standard.count ? [standard componentsJoinedByString:@"; "] : @"none");
+		JRFDiagEvent(@"Floating dock in %@ recorded (%lu app lists)", where, (unsigned long)lists.count);
+	} @catch (NSException *exception) {
+		JRFDiagSet([prefix stringByAppendingString:@" survey error"], exception.reason ?: exception.name);
+	}
+}
+
+// Records a little after the floating dock lays out, never inside its layout.
+static __weak UIView *gSurveyDock;
+static BOOL gSurveyPending = NO;
+
+static void JRFScheduleFloatingDockSurvey(UIView *dock) {
+	if (!gDiag || gFloatingSurveys >= 12) return;
+	gSurveyDock = dock;
+	if (gSurveyPending) return;
+	gSurveyPending = YES;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		gSurveyPending = NO;
+		UIView *latest = gSurveyDock;
+		if (latest) JRFSurveyFloatingDock(latest);
+	});
+}
+
+%group FloatingDockSurvey
+%hook SBFloatingDockView
+- (void)layoutSubviews {
+	%orig;
+	JRFScheduleFloatingDockSurvey((UIView *)self);
+}
+%end
+%end
+
 #pragma mark - Setup
 
 static void JRFPrefsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
@@ -2953,6 +3253,10 @@ static void JRFStartFreezeWatchdog(void) {
 		} else if (JRFHasMethod(objc_getClass("SBHIconManager"), @selector(launchFromIconView:withActions:))) {
 			%init(IconLaunch);
 			[installed addObject:@"app launch (icons only)"];
+		}
+		if (JRFHasMethod(objc_getClass("SBFloatingDockView"), @selector(layoutSubviews))) {
+			%init(FloatingDockSurvey);
+			[installed addObject:@"floating dock survey"];
 		}
 		JRFDiagSet(@"optional hooks", [installed componentsJoinedByString:@", "]);
 		JRFDiagSet(@"has iconCoordinateForIndex:metrics:", JRFYesNo(JRFHasMethod(dockList, @selector(iconCoordinateForIndex:metrics:))));
